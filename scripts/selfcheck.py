@@ -28,6 +28,10 @@ def checks(out):
     test('actual_pdf_and_all_png_pages',rr['status']!='failed' and rr.get('pdf_page_count')==4 and len(rr.get('previews',[]))==4)
     test('all_native_visible_text_found_in_pdf',rr.get('text_probes_missing')==[],rr.get('text_probes_missing'))
     test('specified_example_font_available',not any(f['possible_substitution'] for f in rr.get('fonts',[])))
+    chartpart=pkg.related(pkg.slides()[2],'chart')[0]; chartroot=pkg.root(chartpart)
+    test('column_labels_use_native_series_values',xp(chartroot,'.//c:ser/c:dLbls/c:showVal/@val')==['1','1'] and not xp(chartroot,'.//c:dLbls//c:tx'))
+    exported=(root/'preview/exported-text.txt').read_text(encoding='utf-8').split('\f')[2]
+    test('four_exact_values_are_visible_in_result_pdf',all(v in exported for v in ['0.71','0.76','0.68','0.73']))
     build(root/'slide-plan.json',out/'repeat/presentation.pptx')
     test('deterministic_pptx_repeat',sha((root/'presentation.pptx').read_bytes())==sha((out/'repeat/presentation.pptx').read_bytes()))
     # Local edit is deliberately confined to one title; notes, other slides and shared objects must survive.
@@ -38,6 +42,15 @@ def checks(out):
     test('local_edit_preserves_all_other_parts',all(pkg.parts[n]==edited.parts[n] for n in pkg.parts if n!=pkg.slides()[2]))
     from render import render
     er=render(out/'edit/presentation.pptx',out/'edit/preview'); test('local_edit_real_export',er['status']!='failed')
+    single=copy.deepcopy(plan); single['case_id']='SYNTHETIC-SINGLE-SERIES'; single['total_slides']=1; single.pop('duration_seconds')
+    single['base']=str(root/'target-template.pptx'); single['sources'][0]['path']=str(root/'source.txt'); single['slides']=[copy.deepcopy(plan['slides'][2])]
+    chartop=next(o for o in single['slides'][0]['ops'] if o['op']=='chart')
+    chartop['series']=chartop['series'][1:]
+    write_json(out/'single-plan.json',single); build(out/'single-plan.json',out/'single/presentation.pptx')
+    singlepkg=Package(out/'single/presentation.pptx'); singlechart=singlepkg.root(singlepkg.related(singlepkg.slides()[0],'chart')[0])
+    test('single_series_has_no_redundant_legend',not xp(singlechart,'.//c:legend'))
+    sr=render(out/'single/presentation.pptx',out/'single/preview'); visible=(out/'single/preview/exported-text.txt').read_text(encoding='utf-8')
+    test('labels_follow_rebuilt_selected_series',sr['status']!='failed' and all(v in visible for v in ['0.76','0.73']) and all(v not in visible for v in ['0.71','0.68']))
     # Reference-slide cloning must isolate chart/workbook and preserve content.
     clone=dict(case_id='SYNTHETIC-CLONE',mode='create',base=str(root/'presentation.pptx'),total_slides=2,sources=[dict(id='S1',path=str(root/'source.txt'))],slides=[])
     for i in range(2):

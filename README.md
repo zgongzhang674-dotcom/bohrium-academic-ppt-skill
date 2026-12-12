@@ -1,48 +1,33 @@
-# Evidence-bound academic slides
+# Evidence-bound Slides 2.0.0
 
-A reusable Agent Skill for challenge `ppt-6ad93034`. It turns actual research and supplied PowerPoint templates into editable, traceable talks, and makes local edits without rewriting unrelated slides. **The submission is text-only; real PPTX/PDF/PNG files are produced at runtime.**
+一个让 Agent 根据真实科研材料创建、修改和迁移学术演示稿的文本 Skill。核心是把页级证据、讲稿、模板和最终文件放在同一条可核查流程中。由 Agent 决定哪些主张有证据支持，脚本负责落地为原生 PPTX、定位修改、逐页记录、导出与核查。
 
-## Use
+- [Agent 入口](SKILL.md) · [输入接口](references/interface.md) · [内容取舍](references/method.md)
+- [对照实验与边界](EVALUATION.md) · [调研来源](references/research.md) · [作品说明](SUBMISSION.md)
 
-Load `SKILL.md` into the Agent. Example request:
+## 环境
 
-> Use evidence-bound-slides to complete the supplied case.json and slide-workorder.json. Read the original paper, target template and starting deck. Meet the stated audience, total slide count and duration. Deliver presentation.pptx, actual PDF and page previews, native notes, evidence/change records and the original result.json contract under /app/output.
-
-The Agent must perform scientific reading, planning and visual review; scripts do not replace those decisions. The platform installs this directory at `/skills/weekly-skill`. No hardcoded personal file, API key, hosted model, paid service, or internet connection is required at runtime.
-
-1. Read input and resource manifests; inspect original templates/decks with `scripts/deck.py inspect`.
-2. Extract actual PDF text with `scripts/workflow.py extract`, render source figures, and create a short evidence ledger and slide plan.
-3. Run `check-plan` and `deck.py build`. The latter creates real native objects, inherited layouts, notes, source map and a package-part change log.
-4. Run `deck.py audit` and `render.py`. View every generated PNG, correct scientific/visual defects and preserve versions.
-5. Fill all original output-contract fields, report exceptions and run `workflow.py check-result`.
-
-Full JSON interface, path rules, supported operations and commands are in [references/interface.md](references/interface.md). Scientific and design decisions are in [references/method.md](references/method.md).
-
-## Dependencies and installation
-
-- Python 3.10 or later, `lxml` 4.9–6.x. Pillow 10–13.x is needed only for original image insertion and the self-check. Install from `requirements.txt` if the runtime lacks these; prefer the provided environment and avoid upgrades during a formal case.
-- Real office renderer: LibreOffice Impress (`libreoffice` or `soffice`). Poppler: `pdftotext`, `pdftoppm`, `pdfinfo`. Fontconfig: `fc-match` for substitution reporting. OCR is optional and used only when the actual source requires it.
-- Actual template fonts must be present. The self-authored example uses Noto Sans CJK SC. Do not silently replace a required font in a formal case.
-- Local validation environment: Python 3.12.3, lxml 6.2.1, Pillow 13.0.0, LibreOffice 24.2.7.2 on Ubuntu 24.04/WSL. These are tested local versions, not a claim about the platform image.
+Python 3.10 以上，安装本目录 requirements.txt。推荐 Linux 上的 LibreOffice Impress、Poppler 工具 pdftotext、pdftoppm、pdfinfo 和 fontconfig。安装模板要求的字体，中文示例使用 Noto Sans CJK SC。没有 Poppler 时可用安装了 fitz 兼容入口的 PyMuPDF 读取和栅格化真实 PDF。Office 转 PDF 仍需真实渲染器。可选 jsonschema 用于正式 JSON Schema 验证。运行时优先使用组织方已有环境，禁止依赖个人账户、外部模型或私有文件。
 
 ```bash
 python -m pip install -r requirements.txt
-# Ubuntu only, when missing and installation is allowed:
-# apt-get install libreoffice-impress poppler-utils fontconfig fonts-noto-cjk
-python examples/demo.py --out /tmp/evidence-demo --render
-python scripts/selfcheck.py --out /tmp/evidence-checks
+python examples/roundtrip.py --out /tmp/slides-roundtrip
+python scripts/selfcheck.py --out /tmp/slides-selfcheck
 ```
 
-The demo and self-check create clearly labeled synthetic material/templates themselves. They are interface examples, not official cases, hidden answers or platform whiteboards. Do not run them in place of the actual task. Run them outside the submission directory so binary outputs never enter the text-only package.
+两个命令均使用独立空目录。第一个创建示例输入和含母版的模板，生成两页、局部编辑、原生迁移并运行负例。示例中的虚构计时为 15.40 和 12.20 ms，仅用于演示。查看 create/presentation.pptx、create/preview/presentation.pdf、create/content-map.json、edit/change-log.json、adapt/visual-review.json 和 roundtrip-checks.json。没有真实审阅时 result.json 保持 partial。第二个命令覆盖四页综合示例、图、表、原生备注、版本和渲染等行为。均不使用正式测试题。
 
-## Results and boundaries
+## 用一篇论文运行
 
-Local validation includes native chart/XLSX consistency, source quotations, arithmetic, slide count, time allocation, exact preservation of non-target parts, real PDF/PNG export, Chinese text, source image preservation and failure cases. See [EVALUATION.md](EVALUATION.md) for measured findings and corrected defects. No matched base-Agent/Skill-Agent gain or official score is claimed.
+保留原始 case.json、任务单、论文和模板。给 Agent 加载本目录并指定目标听众与时长，按任务用实际文件编写 brief.json。示例命令在 Skill 根目录执行。
 
-Supported deterministic changes: native text/shape/connector, table, category column/line chart with embedded data, full-image fitting, native notes, template layout inheritance, clone dependencies, bounded phrase replacement and semantic/package diff. PowerPoint animations, complex SmartArt editing, arbitrary equation generation, every chart type, signed/macro files and perfect cross-renderer parity are not guaranteed. For unsupported original objects, retain them or use the available native Office tools and report limits. Original research figures can remain cited raster images when raw data are unavailable; whole slides must remain editable.
+```bash
+python scripts/talk.py prep --case /input/case.json --work /app/work --out /app/output
+python scripts/talk.py run --plan /app/work/brief.json
+```
 
-Technical checks are intentionally narrow. Evidence quotes do not establish semantic entailment, object presence does not establish legibility, and successful export does not establish scientific quality. These require original-source and actual-render review by the Agent.
+按照 SKILL.md 逐页审核呈现和证据后，填写 visual-review.json，并用 talk.py finish 保存最终契约结果。独立运行时三个命令都接受 --case、--work、--out。总页数取任务值，没有隐含的十页限制。材料多时先保留完整可用的初版，再做定点修订。全源迁移需要核对全部原对象和讲稿。若页数和信息量冲突，记录冲突和已保留内容。
 
-## Provenance and reuse
+## 使用边界
 
-[Research record](references/research.md) compares six sources and states what was adapted. The scripts and synthetic demonstration are original, licensed under MIT. Third-party tools keep their own licenses; no third-party paper, slide deck, model weight, font binary or source image is redistributed here.
+支持标准 PPTX。公式可用原有原生对象、可编辑富文本或明确注明来源的原图。复杂公式、链接图表、嵌入应用、动画与字体替换需要逐项复核。数字定位依赖正确提取和选择原文，机器不能证明选中的单位、实验或结论合适。缺原图、无数据、无权限或无渲染工具时报告实际完成度。所有文件都在本地处理。源码按 [MIT](LICENSE) 提供，使用者须自行确认输入材料的使用许可。

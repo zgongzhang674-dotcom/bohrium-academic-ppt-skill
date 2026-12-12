@@ -1,2 +1,2 @@
-https://github.com/zgongzhang674-dotcom/bohrium-academic-ppt-skill
+https://github.com/zgongzhang674-dotcom/bohrium-academic-ppt-skill/tree/v2.0.0
 SKILL.md

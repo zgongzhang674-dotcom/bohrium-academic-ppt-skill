@@ -14,13 +14,23 @@ def dump(path,obj):
     path=Path(path); path.parent.mkdir(parents=True,exist_ok=True)
     path.write_text(json.dumps(obj,ensure_ascii=False,indent=2)+'\n',encoding='utf-8')
 
-def norm(text): return re.sub(r'\s+',' ',str(text)).strip()
+def norm(text):
+    from evidence import normal
+    return normal(text)
 
 def extract(path):
     path=Path(path)
     if path.suffix.lower()=='.pdf':
         exe=shutil.which('pdftotext')
-        if not exe: raise RuntimeError('pdftotext unavailable; use the actual installed PDF parser, not source labels')
+        if not exe:
+            try:
+                import fitz
+                with fitz.open(str(path)) as doc:
+                    pages=[p.get_text() for p in doc]
+            except ImportError:
+                from pypdf import PdfReader
+                pages=[p.extract_text() or '' for p in PdfReader(str(path)).pages]
+            return [dict(page=i+1,text=t,empty=not t.strip()) for i,t in enumerate(pages)]
         p=subprocess.run([exe,'-layout','-enc','UTF-8',str(path),'-'],capture_output=True,timeout=90)
         if p.returncode: raise RuntimeError(p.stderr.decode('utf-8','replace'))
         pages=p.stdout.decode('utf-8','replace').split('\f')
@@ -67,8 +77,14 @@ def check_plan(plan,base):
             if covered!=set(range(1,oldcount+1)): errors.append('coverage must account for every original slide')
             for row in plan['coverage']:
                 if not row.get('destinations') and not row.get('authorized_omission'): errors.append('unjustified omitted source slide')
+                if any(t not in ids and t not in range(1,len(ids)+1) for t in row.get('destinations',[])): errors.append('unknown destination slide')
     for slide in plan['slides']:
-        sid=slide['id']
+        sid=slide.get('id','?')
+        if plan['mode']!='edit':
+            if not str(slide.get('notes') or '').strip(): errors.append(f'{sid}: empty speaker notes')
+            for key in ('layout','clone_slide'):
+                if key in slide and (type(slide[key]) is not int or slide[key]<1): errors.append(f'{sid}: {key} requires 1-based index')
+        if not slide.get('claim') or not slide.get('role'): errors.append(f'{sid}: empty role or main claim')
         for key in ('role','claim','evidence'):
             if key not in slide: errors.append(f'{sid}: missing {key}')
         if plan['mode']!='edit' and 'notes' not in slide: errors.append(f'{sid}: native speaking notes required')
@@ -90,6 +106,8 @@ def check_plan(plan,base):
             elif ev.get('kind') not in ('figure','image','equation','table','native_object'):
                 warnings.append(f'{sid}: locator-only evidence needs manual verification')
         for op in slide.get('ops',[]):
+            if op.get('op') in ('text','replace','remove','cell','chart_value') and sum(k in op for k in ('placeholder_idx','name','shape_id'))!=1: errors.append(f'{sid}: supply exactly one selector')
+            if op.get('op') in ('cell','chart_value') and not op.get('source_note'): errors.append(f'{sid}: correction requires source_note')
             if op.get('op') in ('table','chart','image') and not op.get('source_note'): errors.append(f'{sid}: exhibit needs source_note')
             if op.get('op')=='image' and not (base/op.get('path','')).is_file(): errors.append(f'{sid}: source figure missing')
             if 'box' in op and (len(op['box'])!=4 or any(not isinstance(n,(int,float)) for n in op['box'])): errors.append(f'{sid}: invalid box')
@@ -102,8 +120,11 @@ def check_plan(plan,base):
                 else: raise ValueError('supported calculations: difference, relative_percent, ratio')
                 if abs(value-Decimal(calc['result']))>Decimal(calc.get('tolerance','0')): errors.append(f'{sid}: incorrect derived number')
             except Exception as ex: errors.append(f'{sid}: invalid calculation: {ex}')
-    if 'duration_seconds' in plan:
+    if 'duration_seconds' in plan and plan.get('timings') and plan['mode']=='edit':
+        if len(plan['timings'])!=plan['total_slides'] or any(x<=0 for x in plan['timings']) or abs(sum(plan['timings'])-plan['duration_seconds'])>.1: errors.append('invalid full edit timing')
+    elif 'duration_seconds' in plan:
         if any('seconds' not in s for s in plan['slides']): errors.append('duration requires per-slide seconds')
+        elif any(not isinstance(s['seconds'],(int,float)) or not s['seconds']>0 for s in plan['slides']): errors.append('nonpositive speaking time')
         elif abs(sum(s['seconds'] for s in plan['slides'])-plan['duration_seconds'])>0.1: errors.append('speaking times do not sum to duration')
     return dict(status='failed' if errors else 'passed_mechanical_plan_checks',errors=errors,warnings=warnings,source_checks=checked,semantic_entailment='requires_agent_review')
 
@@ -111,6 +132,7 @@ def required_fields(contract):
     if isinstance(contract,list): return [x if isinstance(x,str) else x.get('name') for x in contract]
     if isinstance(contract,dict):
         if isinstance(contract.get('required'),list): return contract['required']
+        if isinstance(contract.get('fields'),dict): return list(contract['fields'])
         if isinstance(contract.get('fields'),list): return required_fields(contract['fields'])
         if isinstance(contract.get('properties'),dict): return list(contract['properties'])
         return list(contract)
@@ -132,7 +154,8 @@ def check_result(casepath,resultpath):
         except Exception as ex: errors.append('original JSON schema: '+str(ex))
     def visit(v,key=''):
         if isinstance(v,dict):
-            for k,x in v.items(): visit(x,k)
+            for k,x in v.items():
+                if k not in ('quote','locator','source_note','text','claim','notes','message','speaker_notes','reason','description'): visit(x,k)
         elif isinstance(v,list):
             for x in v: visit(x,key)
         elif isinstance(v,str) and not re.match(r'^https?://',v):

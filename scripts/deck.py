@@ -133,7 +133,7 @@ def shape_record(s):
 def inspect(pkg):
     p=pkg.root('ppt/presentation.xml'); size=xp(p,'./p:sldSz')[0]
     def entry(part):
-        return dict(part=part,sha256=sha(pkg.parts[part]),name=pkg.root(part).get('name'),
+        return dict(part=part,sha256=sha(pkg.parts[part]),name=next(iter(xp(pkg.root(part),'./p:cSld/@name')),None),
                     layouts=pkg.related(part,'slideLayout'), shapes=[shape_record(s) for s in shapes(pkg.root(part))])
     return dict(size_inches=[int(size.get(k))/EMU for k in ('cx','cy')],
                 slides=[dict(index=i+1,**entry(n),notes=[texts(pkg.root(k)) for k in pkg.related(n,'notesSlide')]) for i,n in enumerate(pkg.slides())],
@@ -210,10 +210,30 @@ def text_shape(root,op):
         if op.get('font'):
             sub(rp,'a:latin',typeface=op['font']); sub(rp,'a:ea',typeface=op['font'])
         sub(r,'a:t').text=line
+    if op.get('runs'):
+        # Native rich text runs can carry separate operator/variable styles and indices.
+        paras=xp(body,'./a:p')
+        if len(paras)!=1: raise ValueError('rich runs need one paragraph')
+        par=paras[0]; template=xp(par,'./a:r')[0];par.remove(template)
+        for item in op['runs']:
+            r=copy.deepcopy(template); props=xp(r,'./a:rPr')[0]
+            xp(r,'./a:t')[0].text=item['text']
+            for key,field in [('italic','i'),('bold','b')]:
+                if key in item: props.set(field,'1' if item[key] else '0')
+            if item.get('script'): props.set('baseline',{'sub':'-25000','super':'30000'}[item['script']])
+            if item.get('font_size'): props.set('sz',str(round(100*item['font_size'])))
+            if item.get('color'):
+                for x in xp(props,'./a:solidFill'): props.remove(x)
+                fill=el('a:solidFill');sub(fill,'a:srgbClr',val=item['color']);props.insert(0,fill)
+            if item.get('font'):
+                for t in ('latin','ea'):
+                    for x in xp(props,'./a:'+t):props.remove(x)
+                    sub(props,'a:'+t,typeface=item['font'])
+            par.append(r)
     return s
 
 def new_from_layout(pkg,layout):
-    part=pkg.unique('ppt/slides','ebs_slide','.xml')
+    part=pkg.unique('ppt/slides','slide','.xml')
     root=E.Element(tag('p:sld'),nsmap={k:NS[k] for k in ('p','a','r')}); cs=sub(root,'p:cSld'); tree=sub(cs,'p:spTree')
     layoutroot=pkg.root(layout)
     for child in xp(layoutroot,'./p:cSld/p:spTree/*'):
@@ -221,6 +241,9 @@ def new_from_layout(pkg,layout):
             item=copy.deepcopy(child)
             if child.tag==tag('p:sp') and xp(child,'.//p:ph')[0].get('type') not in ('dt','ftr','sldNum'):
                 if xp(item,'./p:txBody'): set_text(item,'')
+            if child.tag==tag('p:sp') and xp(child,'.//p:ph[@type="dt"]') and xp(item,'.//a:fld[starts-with(@type,"datetime")]'):
+                # Layout sample dates are not the presentation date. Retain the addressable slot.
+                set_text(item,'')
             tree.append(item)
     cmap=sub(root,'p:clrMapOvr'); sub(cmap,'a:masterClrMapping')
     pkg.put(part,root); pkg.relation(part,layout,'slideLayout')
@@ -233,7 +256,7 @@ def notes(pkg,part,text):
         body=[s for s in shapes(root) if xp(s,'.//p:ph[@type="body"]')]
         if body: set_text(body[0],text); pkg.put(n,root); return
         raise ValueError('existing notes have no body placeholder; use native Office for this unusual notes structure')
-    n=pkg.unique('ppt/notesSlides','ebs_notes','.xml')
+    n=pkg.unique('ppt/notesSlides','notesSlide','.xml')
     root=E.Element(tag('p:notes'),nsmap={k:NS[k] for k in ('p','a','r')}); tree=sub(sub(root,'p:cSld'),'p:spTree')
     nv=sub(tree,'p:nvGrpSpPr'); sub(nv,'p:cNvPr',id='1',name=''); sub(nv,'p:cNvGrpSpPr'); sub(nv,'p:nvPr'); sub(tree,'p:grpSpPr')
     s=text_shape(root,{'box':[0.5,1,6,7],'name':'Notes body','text':text,'font_size':12})
@@ -285,16 +308,27 @@ def table(root,op):
     if not rows or not rows[0] or len({len(r) for r in rows})!=1: raise ValueError('table must be rectangular')
     s,data=frame(root,op,'http://schemas.openxmlformats.org/drawingml/2006/table'); t=sub(data,'a:tbl'); sub(t,'a:tblPr',firstRow='1',bandRow='1')
     grid=sub(t,'a:tblGrid')
-    for _ in rows[0]: sub(grid,'a:gridCol',w=round(op['box'][2]*EMU/len(rows[0])))
+    widths=op.get('widths',[1]*len(rows[0]))
+    if len(widths)!=len(rows[0]) or min(widths)<=0: raise ValueError('supply one positive relative width per column')
+    for v in widths: sub(grid,'a:gridCol',w=round(op['box'][2]*EMU*v/sum(widths)))
     for ri,row in enumerate(rows):
         tr=sub(t,'a:tr',h=round(op['box'][3]*EMU/len(rows)))
-        for value in row:
+        for ci,value in enumerate(row):
             tc=sub(tr,'a:tc'); body=sub(tc,'a:txBody'); sub(body,'a:bodyPr'); sub(body,'a:lstStyle')
-            p=sub(body,'a:p'); r=sub(p,'a:r'); rp=sub(r,'a:rPr',sz=round(op.get('font_size',18)*100),b='1' if ri==0 else '0')
+            p=sub(body,'a:p')
+            aligned=ci+1 in op.get('right_cols',[])
+            sub(sub(p,'a:pPr',algn='r' if aligned else 'l'),'a:buNone')
+            r=sub(p,'a:r'); rp=sub(r,'a:rPr',sz=round(op.get('font_size',18)*100),b='1' if ri==0 else '0')
+            sub(sub(rp,'a:solidFill'),'a:srgbClr',val=op.get('header_color','153448') if ri==0 else op.get('color','172B4D'))
             if op.get('font'): sub(rp,'a:latin',typeface=op['font']); sub(rp,'a:ea',typeface=op['font'])
-            sub(sub(rp,'a:solidFill'),'a:srgbClr',val=op.get('color','172B4D')); sub(r,'a:t').text=str(value)
-            pr=sub(tc,'a:tcPr',marL='91440',marR='91440',marT='45720',marB='45720')
-            sub(sub(pr,'a:solidFill'),'a:srgbClr',val=op.get('header_fill','E3ECF7') if ri==0 else 'FFFFFF')
+            sub(r,'a:t').text=str(value)
+            pr=sub(tc,'a:tcPr',anchor='ctr',marL='109728',marR='109728',marT='36576',marB='36576')
+            for key in ('lnL','lnR','lnT','lnB'):
+                ln=sub(pr,'a:'+key,w='12700' if ri==0 else '7600')
+                if key=='lnB': sub(sub(ln,'a:solidFill'),'a:srgbClr',val=op.get('rule_color','B6CDD4'))
+                else: sub(ln,'a:noFill')
+            fill=op.get('header_fill','E4F1F1') if ri==0 else op.get('alternate','F5F8F9') if ri%2==0 else 'FFFFFF'
+            sub(sub(pr,'a:solidFill'),'a:srgbClr',val=fill)
     return s
 
 def colname(n):
@@ -327,6 +361,14 @@ def workbook(categories,series,source):
             zi=zipfile.ZipInfo(n,(2020,1,1,0,0,0)); zi.compress_type=zipfile.ZIP_DEFLATED; z.writestr(zi,d)
     return bio.getvalue()
 
+def chart_text_properties(parent,size,font=None):
+    tx=sub(parent,'c:txPr'); sub(tx,'a:bodyPr'); sub(tx,'a:lstStyle')
+    p=sub(tx,'a:p'); pp=sub(p,'a:pPr'); rp=sub(pp,'a:defRPr',sz=round(size*100))
+    sub(sub(rp,'a:solidFill'),'a:srgbClr',val='172B4D')
+    if font: sub(rp,'a:latin',typeface=font); sub(rp,'a:ea',typeface=font)
+    sub(p,'a:endParaRPr',lang='en-US')
+
+
 def chart(pkg,part,root,op):
     cats=op['categories']; series=op['series']; kind=op.get('chart_type','column')
     if kind not in ('column','line'): raise ValueError('chart helper supports column and line only; preserve other chart types with native tools')
@@ -346,6 +388,17 @@ def chart(pkg,part,root,op):
         cache=sub(sr,'c:strCache'); sub(cache,'c:ptCount',val='1'); sub(sub(cache,'c:pt',idx='0'),'c:v').text=spec['name']
         sp=sub(s,'c:spPr'); fill=sub(sp,'a:solidFill') if kind=='column' else sub(sub(sp,'a:ln',w='25400'),'a:solidFill')
         sub(fill,'a:srgbClr',val=colors[i%len(colors)])
+        if op.get('point_colors') and kind=='column':
+            if len(op['point_colors'])!=len(cats): raise ValueError('one color per category')
+            for j,c in enumerate(op['point_colors']):
+                point=sub(s,'c:dPt'); sub(point,'c:idx',val=j)
+                sub(sub(sub(point,'c:spPr'),'a:solidFill'),'a:srgbClr',val=c)
+        if op.get('data_labels',kind=='column'):
+            labels=sub(s,'c:dLbls')
+            sub(labels,'c:numFmt',formatCode=op.get('number_format','0.00'),sourceLinked='0')
+            chart_text_properties(labels,op.get('label_font_size',14),op.get('font'))
+            sub(labels,'c:dLblPos',val='outEnd' if kind=='column' else 't')
+            for key,value in [('showLegendKey',0),('showVal',1),('showCatName',0),('showSerName',0),('showPercent',0),('showBubbleSize',0)]: sub(labels,'c:'+key,val=value)
         cr=sub(sub(s,'c:cat'),'c:strRef'); sub(cr,'c:f').text=f'Data!$A$2:$A${len(cats)+1}'
         cc=sub(cr,'c:strCache'); sub(cc,'c:ptCount',val=len(cats))
         for j,v in enumerate(cats): sub(sub(cc,'c:pt',idx=j),'c:v').text=str(v)
@@ -357,11 +410,21 @@ def chart(pkg,part,root,op):
         ax=sub(plot,'c:'+axis); sub(ax,'c:axId',val=ident); sc=sub(ax,'c:scaling'); sub(sc,'c:orientation',val='minMax')
         if axis=='valAx' and kind=='column': sub(sc,'c:min',val=op.get('min',0))
         sub(ax,'c:delete',val='0'); sub(ax,'c:axPos',val=pos)
-        if axis=='valAx': sub(ax,'c:majorGridlines'); sub(ax,'c:numFmt',formatCode=op.get('number_format','0.00'),sourceLinked='0')
-        sub(ax,'c:tickLblPos',val='nextTo'); sub(ax,'c:crossAx',val=cross); sub(ax,'c:crosses',val='autoZero')
+        if axis=='valAx':
+            if op.get('gridlines',True):
+                grid=sub(ax,'c:majorGridlines'); gridline=sub(sub(grid,'c:spPr'),'a:ln',w='6350')
+                sub(sub(gridline,'a:solidFill'),'a:srgbClr',val=op.get('grid_color','E1E6EC'))
+            sub(ax,'c:numFmt',formatCode=op.get('number_format','0.00'),sourceLinked='0')
+        sub(ax,'c:majorTickMark',val='none'); sub(ax,'c:minorTickMark',val='none')
+        sub(ax,'c:tickLblPos',val='nextTo')
+        chart_text_properties(ax,op.get('axis_font_size',13),op.get('font'))
+        sub(ax,'c:crossAx',val=cross); sub(ax,'c:crosses',val='autoZero')
         if axis=='catAx': sub(ax,'c:auto',val='1'); sub(ax,'c:lblAlgn',val='ctr'); sub(ax,'c:lblOffset',val='100')
         else: sub(ax,'c:crossBetween',val='between')
-    legend=sub(ch,'c:legend'); sub(legend,'c:legendPos',val='b'); sub(legend,'c:overlay',val='0'); sub(ch,'c:plotVisOnly',val='1'); sub(ch,'c:dispBlanksAs',val='gap')
+    if op.get('show_legend',len(series)>1):
+        legend=sub(ch,'c:legend'); sub(legend,'c:legendPos',val=op.get('legend_position','t')); sub(legend,'c:overlay',val='0')
+        chart_text_properties(legend,op.get('axis_font_size',13),op.get('font'))
+    sub(ch,'c:plotVisOnly',val='1'); sub(ch,'c:dispBlanksAs',val='gap')
     rid=pkg.relation(name,book,'package'); ext=sub(cs,'c:externalData',**{tag('r:id'):rid}); sub(ext,'c:autoUpdate',val='0')
     pkg.put(name,cs); pkg.content_type(name,'application/vnd.openxmlformats-officedocument.drawingml.chart+xml')
     s,data=frame(root,op,NS['c']); crid=pkg.relation(part,name,'chart'); sub(data,'c:chart',**{tag('r:id'):crid}); return s
@@ -376,8 +439,12 @@ def connector(root,op):
     # DrawingML tailEnd is the end point; headEnd is the start point.
     sub(ln,'a:headEnd',type='none'); sub(ln,'a:tailEnd',type=op.get('arrow','triangle')); return s
 
-def apply_ops(pkg,part,spec,base):
+def apply_ops(pkg,part,spec,base,src=None,transfers=None):
     root=pkg.root(part); tree=xp(root,'./p:cSld/p:spTree')[0]
+    if spec.get('take'):
+        from native import copy_objects
+        if not src: raise ValueError('take requires adaptation from starting_deck')
+        copy_objects(src,pkg,part,spec,root,transfers)
     for op in spec.get('ops',[]):
         kind=op['op']
         if kind in ('text','replace','remove'):
@@ -385,6 +452,9 @@ def apply_ops(pkg,part,spec,base):
             if kind=='text': set_text(target,op['text'])
             elif kind=='replace': replace_text(target,op['before'],op['after'],op.get('expected',1))
             else: target.getparent().remove(target)
+        elif kind in ('chart_value','cell'):
+            from evidence import correct
+            correct(pkg,part,root,op)
         elif kind in ('textbox','shape'): tree.append(text_shape(root,op))
         elif kind=='image': tree.append(picture(pkg,part,root,op,base))
         elif kind=='table': tree.append(table(root,op))
@@ -395,14 +465,41 @@ def apply_ops(pkg,part,spec,base):
     if 'notes' in spec:
         source_lines=[f"{e['source_id']}: {e['locator']}" for e in spec.get('evidence',[])]
         note=spec['notes']
-        if source_lines: note+='\n\nSources\n'+'\n'.join(source_lines)
+        if source_lines and not spec.get('exact_notes'): note+='\n\nSources\n'+'\n'.join(source_lines)
         notes(pkg,part,note)
+
+def discard_unused_examples(pkg):
+    """Only after replacing the slide list. Follow relationships, never guess by slide numbering."""
+    seen=set(); pending=['']
+    while pending:
+        name=pending.pop()
+        if name in seen: continue
+        seen.add(name)
+        for r in pkg.rels(name):
+            if r.get('TargetMode')!='External':
+                pending.append(resolve(name,r.get('Target')))
+    dropped=set()
+    for n in list(pkg.parts):
+        if n.startswith(('ppt/slides/','ppt/notesSlides/','ppt/charts/','ppt/embeddings/','ppt/media/')) and n not in seen and '/_rels/' not in n:
+            dropped.add(n)
+            pkg.parts.pop(n);pkg.parts.pop(relpath(n),None)
+    if dropped:
+        ct=pkg.root('[Content_Types].xml')
+        for c in list(ct):
+            if c.get('PartName','').lstrip('/') in dropped:ct.remove(c)
+        pkg.put('[Content_Types].xml',ct)
 
 def build(planfile,out):
     from workflow import check_plan
     pf=Path(planfile).resolve(); plan=json.loads(pf.read_text(encoding='utf-8')); base=pf.parent
     report=check_plan(plan,base)
     if report['errors']: raise ValueError('plan invalid: '+json.dumps(report['errors'],ensure_ascii=False))
+    from native import complete_map
+    from evidence import bind
+    pins=[]; transfers=[]
+    for spec in plan['slides']:
+        for op in spec.get('ops',[]): bind(spec,op,pins)
+    src=Package(base/plan['starting_deck']) if plan['mode']=='adapt' else None
     pkg=Package((base/plan['base']).resolve()); before=inspect(pkg); originals=pkg.slides(); generated=[]
     if plan['mode']=='edit':
         for spec in plan['slides']:
@@ -411,7 +508,7 @@ def build(planfile,out):
         for spec in plan['slides']:
             if 'clone_slide' in spec: part=pkg.clone(originals[spec['clone_slide']-1])
             else: part=new_from_layout(pkg,pkg.layouts()[spec['layout']-1])
-            apply_ops(pkg,part,spec,base); generated.append((part,spec))
+            apply_ops(pkg,part,spec,base,src,transfers); generated.append((part,spec))
         pres=pkg.root('ppt/presentation.xml'); lists=xp(pres,'./p:sldIdLst')
         if lists: listing=lists[0]; listing.clear()
         else:
@@ -423,12 +520,24 @@ def build(planfile,out):
         for i,(part,_) in enumerate(generated):
             rid=pkg.relation('ppt/presentation.xml',part,'slide'); sub(listing,'p:sldId',id=256+i,**{tag('r:id'):rid})
         pkg.put('ppt/presentation.xml',pres)
+    if plan['mode']!='edit': discard_unused_examples(pkg)
+    mapped=complete_map(pkg,plan,generated,src,transfers)
+    mapped.update(bound_values=pins,source_checks=report['source_checks'])
     actual=audit(pkg,plan)
+    actual['template_unchanged']=before['template_parts']==inspect(pkg)['template_parts']
+    if not actual['template_unchanged']: raise ValueError('template changed')
+    if plan['mode']=='edit':
+        locked=[n for n in originals if n not in dict(generated)]
+        check=[p for n in locked for p in [n,relpath(n),*pkg.related(n,'notesSlide'),*pkg.related(n,'chart'),*pkg.related(n,'image')]]
+        actual['unchanged_slide_parts']=locked
+        if any(pkg.parts.get(k)!=pkg.original.get(k) for k in check): raise ValueError('edit altered protected parts')
     if actual['errors']: raise ValueError('structural checks failed: '+json.dumps(actual['errors'],ensure_ascii=False))
-    if Path(out).resolve()==(base/plan['base']).resolve(): raise ValueError('output must not overwrite input')
+    originals_on_disk=[plan['base']]+[x['path'] for x in plan['sources']]+([plan['starting_deck']] if plan.get('starting_deck') else [])
+    if Path(out).resolve() in [(base/f).resolve() for f in originals_on_disk]: raise ValueError('output must not overwrite input')
     pkg.save(out)
     d=Path(out).parent
-    write_json(d/'content-map.json',dict(case_id=plan['case_id'],sources=plan['sources'],slides=[dict(part=part,**{k:v for k,v in spec.items() if k!='ops'}) for part,spec in generated],coverage=plan.get('coverage',[])))
+    write_json(d/'content-map.json',mapped)
+    write_json(d/'value-bindings.json',pins)
     write_json(d/'change-log.json',dict(case_id=plan['case_id'],mode=plan['mode'],base_sha256=sha((base/plan['base']).read_bytes()),output_sha256=sha(Path(out).read_bytes()),reason=plan.get('change_reason'),parts=part_diff(pkg.original,pkg.parts),slides=slide_diff(before,inspect(pkg))))
     write_json(d/'structure-checks.json',actual)
     return dict(output=str(Path(out).resolve()),slides=len(pkg.slides()),sha256=sha(Path(out).read_bytes()))
@@ -476,22 +585,21 @@ def audit(pkg,plan=None):
     if plan and len(inv['slides'])!=plan['total_slides']: errors.append('total slide count mismatch')
     chart_checks=[]
     for n in pkg.parts:
-        if n.startswith('ppt/charts/') and n.endswith('.xml') and '/_rels/' not in n:
+        if n.startswith('ppt/charts/') and n.endswith('.xml') and '/_rels/' not in n and parse(pkg.parts[n]).tag==tag('c:chartSpace'):
             books=pkg.related(n,'package'); result=dict(part=n,embedded_workbooks=books)
             if not books: warnings.append('chart without embedded workbook: '+n)
             else:
                 try:
-                    with zipfile.ZipFile(io.BytesIO(pkg.parts[books[0]])) as z:
-                        ws=parse(z.read('xl/worksheets/sheet1.xml'))
-                        cells={c.get('r'): ''.join(c.itertext()) for c in xp(ws,'.//s:c')}
+                    from evidence import sheet_data
+                    sheet,ws,cells=sheet_data(pkg.parts[books[0]])
                     mismatches=[]
                     for ref in xp(pkg.root(n),'.//c:numRef | .//c:strRef'):
                         formula=xp(ref,'./c:f/text()')[0]; match=re.search(r'!\$?([A-Z]+)\$?(\d+)(?::\$?([A-Z]+)\$?(\d+))?$',formula)
                         if not match: continue
                         column,start,endcol,end=match.groups()
                         if endcol and endcol!=column: continue
-                        values=xp(ref,'.//c:pt/c:v/text()')
-                        for j,val in enumerate(values):
+                        for point in xp(ref,'.//c:pt'):
+                            j=int(point.get('idx')); val=point.findtext(tag('c:v'))
                             key=f'{column}{int(start)+j}'; cell=cells.get(key)
                             try: same=float(val)==float(cell)
                             except (TypeError,ValueError): same=val==cell

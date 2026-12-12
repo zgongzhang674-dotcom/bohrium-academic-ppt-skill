@@ -22,8 +22,7 @@ def render(source,out,dpi=110,timeout=120):
     try:
         office=shutil.which('libreoffice') or shutil.which('soffice')
         if not office: raise RuntimeError('actual Office renderer unavailable; no mock preview produced')
-        for tool in ('pdftoppm','pdftotext','pdfinfo'):
-            if not shutil.which(tool): raise RuntimeError('required renderer helper unavailable: '+tool)
+        poppler=all(shutil.which(tool) for tool in ('pdftoppm','pdftotext','pdfinfo'))
         report['office_version']=run([office,'--version'],15)['stdout'].strip()
         with tempfile.TemporaryDirectory(prefix='evidence-slides-') as temp:
             temp=Path(temp); export=temp/'export'; export.mkdir(); profile=temp/'profile'
@@ -32,28 +31,45 @@ def render(source,out,dpi=110,timeout=120):
             if step['returncode'] or not fresh.is_file() or fresh.stat().st_size<100: raise RuntimeError('LibreOffice did not create a fresh PDF; see renderer log')
             pdf=out/(source.stem+'.pdf'); shutil.copyfile(fresh,pdf)
         pkg=Package(source); inv=inspect(pkg)
-        info=run(['pdfinfo',str(pdf)],20); report['steps'].append(info)
-        page_match=re.search(r'^Pages:\s+(\d+)',info['stdout'],re.M)
-        if not page_match: raise RuntimeError('cannot establish real PDF page count')
-        report['pdf_page_count']=int(page_match.group(1)); report['pptx_slide_count']=len(inv['slides'])
-        if report['pdf_page_count']!=len(inv['slides']): raise RuntimeError('PDF/PPTX page count mismatch')
-        prefix=out/'slide'; p=run(['pdftoppm','-png','-r',str(dpi),str(pdf),str(prefix)],timeout); report['steps'].append(p)
-        previews=sorted(out.glob('slide-*.png'))
-        if p['returncode'] or len(previews)!=report['pdf_page_count']: raise RuntimeError('not every actual PDF page produced a PNG; use a fresh preview directory')
-        text=run(['pdftotext','-layout','-enc','UTF-8',str(pdf),'-'],30); report['steps'].append(dict(command=text['command'],returncode=text['returncode'],stderr=text['stderr']))
-        (out/'exported-text.txt').write_text(text['stdout'],encoding='utf-8')
-        # Use the full stdout for comparison; large deck extraction is repeated without log truncation.
-        full=subprocess.run(['pdftotext','-layout','-enc','UTF-8',str(pdf),'-'],capture_output=True,check=True,timeout=30).stdout.decode('utf-8','replace')
-        (out/'exported-text.txt').write_text(full,encoding='utf-8'); pages=full.split('\f')
-        missing=[]
+        if poppler:
+            info=run(['pdfinfo',str(pdf)],20); report['steps'].append(info)
+            page_match=re.search(r'^Pages:\s+(\d+)',info['stdout'],re.M)
+            if not page_match: raise RuntimeError('cannot establish real PDF page count')
+            report['pdf_page_count']=int(page_match.group(1)); report['pptx_slide_count']=len(inv['slides'])
+            if report['pdf_page_count']!=len(inv['slides']): raise RuntimeError('PDF/PPTX page count mismatch')
+            prefix=out/'slide'; p=run(['pdftoppm','-png','-r',str(dpi),str(pdf),str(prefix)],timeout); report['steps'].append(p)
+            previews=sorted(out.glob('slide-*.png'))
+            if p['returncode'] or len(previews)!=report['pdf_page_count']: raise RuntimeError('not every actual PDF page produced a PNG; use a fresh preview directory')
+            full=subprocess.run(['pdftotext','-layout','-enc','UTF-8',str(pdf),'-'],capture_output=True,check=True,timeout=30).stdout.decode('utf-8','replace')
+            (out/'exported-text.txt').write_text(full,encoding='utf-8'); pages=full.split('\f')
+            linear=subprocess.run(['pdftotext','-raw','-enc','UTF-8',str(pdf),'-'],capture_output=True,timeout=30).stdout.decode('utf-8','replace').split('\f')
+        else:
+            import fitz
+            previews=[];pages=[];linear=[]
+            with fitz.open(str(pdf)) as doc:
+                report.update(pdf_page_count=len(doc),pptx_slide_count=len(inv['slides']),rasterizer='PyMuPDF')
+                if len(doc)!=len(inv['slides']): raise RuntimeError('PDF/PPTX page count mismatch')
+                for i,pg in enumerate(doc,1):
+                    page=out/f'slide-{i:0{len(str(len(doc)))}d}.png'
+                    pg.get_pixmap(matrix=fitz.Matrix(dpi/72,dpi/72),alpha=False).save(str(page))
+                    previews.append(page); pages.append(pg.get_text(sort=True));linear.append(pg.get_text())
+            (out/'exported-text.txt').write_text('\f'.join(pages),encoding='utf-8')
+        missing=[]; cross_checked=[]
         for i,s in enumerate(inv['slides']):
             actual=re.sub(r'\s+','',pages[i]) if i<len(pages) else ''
             for obj in s['shapes']:
                 # A text probe is diagnostic, not an exact font/layout oracle.
                 expected=[re.sub(r'\s+','',line) for line in obj['text'].split('\n') if line.strip()]
                 absent=[line for line in expected if line not in actual]
+                raw=re.sub(r'\s+','',linear[i]) if i<len(linear) else ''
+                if absent and all(line in raw for line in absent):
+                    cross_checked.append(dict(slide=i+1,shape_id=obj['id'],method='raw order'))
+                absent=[line for line in absent if line not in raw]
+                if (obj.get('placeholder') or {}).get('type')=='sldNum' and absent==['‹#›'] and re.search(r'(?<!\d)'+str(i+1)+r'(?!\d)',pages[i]):
+                    cross_checked.append(dict(slide=i+1,shape_id=obj['id'],method='possible resolved slide field, verify footer'))
+                    absent=[]
                 if absent: missing.append(dict(slide=i+1,shape_id=obj['id'],expected=absent[:8]))
-        report['text_probes_missing']=missing
+        report['text_probes_missing']=missing; report['confirmed_in_alternate_order']=cross_checked
         if missing: report['warnings'].append('some native text was not found verbatim on its PDF page; inspect for clipping, substitution or extraction order')
         fonts=set()
         for n in pkg.parts:
